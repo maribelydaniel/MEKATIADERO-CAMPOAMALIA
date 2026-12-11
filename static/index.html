@@ -1115,7 +1115,7 @@
       const cats = [...new Set(allProducts.map(p => p.category).filter(Boolean))].sort();
       const box = document.getElementById("posCategoryChips");
       box.innerHTML = `<button class="chip ${selectedCategory === "" ? "active" : ""}" onclick="selectCat('')">Todos (${allProducts.length})</button>` +
-        cats.map(c => `<button class="chip ${selectedCategory === c ? "active" : ""}" onclick="selectCat('${c.replace(/'/g, "\'")}')">${c}</button>`).join("");
+        cats.map(c => `<button class="chip ${selectedCategory === c ? "active" : ""}" onclick="selectCat('${c.replace(/'/g, "\\'")}')">${c}</button>`).join("");
     }
 
     function selectCat(cat) {
@@ -1304,6 +1304,20 @@
       }
     }
 
+    async function deleteSale(sid, amount) {
+      if (!confirm(`¿Eliminar esta venta de ${money(amount)}?\n\nSe devolverán las unidades al inventario y se descontará del resumen y fiados.`)) return;
+      try {
+        await api(`/api/sales/${sid}`, { method: "DELETE" });
+        toast("🗑️ Venta eliminada y unidades devueltas");
+        await Promise.all([loadProducts(), loadCustomers(), refreshHeaderDebt()]);
+        const activeView = document.querySelector(".view.active")?.id;
+        if (activeView === "view-resumen") await loadSummary();
+        if (activeView === "view-historial") await loadMovements();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    }
+
     // ==================== QUIÉNES ME DEBEN ====================
     async function loadCustomers() {
       const q = document.getElementById("customerSearch")?.value || "";
@@ -1344,7 +1358,7 @@
             <div style="text-align:right;">
               <div class="debt-amount ${owes ? "" : "clear"}">${owes ? `Debe ${money(c.balance)}` : "✅ Al día"}</div>
               <div style="display:flex; gap:6px; margin-top:6px; justify-content:flex-end;">
-                ${owes ? `<button class="btn btn-primary btn-sm" onclick="openAbonoModal(${c.id}, '${c.name.replace(/'/g, "\'")}', ${c.balance})">💰 Abonó</button>` : ""}
+                ${owes ? `<button class="btn btn-primary btn-sm" onclick="openAbonoModal(${c.id}, '${c.name.replace(/'/g, "\\'")}', ${c.balance})">💰 Abonó</button>` : ""}
                 <button class="btn btn-soft btn-sm" onclick="openCustomerDetail(${c.id})">📋 Ver cuenta</button>
               </div>
             </div>
@@ -1544,9 +1558,9 @@
                   Hay: ${p.stock} uds
                 </span>
                 <div style="display:flex; gap:6px; margin-top:8px;">
-                  <button class="btn btn-primary btn-sm" onclick="openRestockModal(${p.id}, '${p.name.replace(/'/g, "\'")}')">+ Surtir</button>
+                  <button class="btn btn-primary btn-sm" onclick="openRestockModal(${p.id}, '${p.name.replace(/'/g, "\\'")}')">+ Surtir</button>
                   <button class="btn btn-soft btn-sm" onclick="openProductModal(${p.id})">✏️</button>
-                  <button class="btn btn-danger-soft btn-sm" onclick="deleteProduct(${p.id}, '${p.name.replace(/'/g, "\'")}')">🗑️</button>
+                  <button class="btn btn-danger-soft btn-sm" onclick="deleteProduct(${p.id}, '${p.name.replace(/'/g, "\\'")}')">🗑️</button>
                 </div>
               </div>
             </div>
@@ -1702,7 +1716,10 @@
                   </span>
                   <span>${s.items}</span>
                 </div>
-                <strong>${money(s.total)}</strong>
+                <div style="display:flex; align-items:center; gap:6px; white-space:nowrap;">
+                  <strong>${money(s.total)}</strong>
+                  <button type="button" class="btn btn-danger-soft btn-sm" style="padding:4px 8px;" title="Eliminar venta" onclick="deleteSale(${s.id}, ${s.total})">🗑️</button>
+                </div>
               </div>
             `).join("") : `<div style="font-size:12px; color:var(--muted);">Solo se recibieron abonos este día.</div>`}
           </div>
@@ -1742,7 +1759,7 @@
             <strong>${p.name}</strong>
             <div style="font-size:11px; color:var(--muted);">Quedan ${p.stock} uds</div>
           </div>
-          <button class="btn btn-primary btn-sm" onclick="openRestockModal(${p.id}, '${p.name.replace(/'/g, "\'")}')">+ Surtir</button>
+          <button class="btn btn-primary btn-sm" onclick="openRestockModal(${p.id}, '${p.name.replace(/'/g, "\\'")}')">+ Surtir</button>
         </div>
       `).join("") : `<p style="color:var(--muted); font-size:13px;">Tienes buen surtido en todos los productos.</p>`;
 
@@ -1756,7 +1773,10 @@
             <div style="font-size:13px; font-weight:700; margin-top:3px;">${s.items || "Venta"}</div>
             <div style="font-size:11px; color:var(--muted);">${s.date}</div>
           </div>
-          <strong>${money(s.total)}</strong>
+          <div style="display:flex; align-items:center; gap:6px; white-space:nowrap;">
+            <strong>${money(s.total)}</strong>
+            <button type="button" class="btn btn-danger-soft btn-sm" style="padding:4px 8px;" title="Eliminar venta" onclick="deleteSale(${s.id}, ${s.total})">🗑️</button>
+          </div>
         </div>
       `).join("") : `<p style="color:var(--muted); font-size:13px;">Aún no has anotado ventas.</p>`;
 
@@ -1819,14 +1839,17 @@
         else if (isFiado) badge = `<span class="pill pill-amber">📒 Fiado${m.customer_name ? " · " + m.customer_name : ""}</span>`;
         return `
           <div class="row-item">
-            <div>
+            <div style="min-width:0; flex:1;">
               ${badge}
               <strong style="margin-left:6px;">${m.product_name} (x${m.qty})</strong>
               <div style="font-size:11px; color:var(--muted); margin-top:2px;">
                 ${m.date} · Unidades: ${m.stock_before} → ${m.stock_after} ${m.note ? "· " + m.note : ""}
               </div>
             </div>
-            <strong>${money(m.total)}</strong>
+            <div style="display:flex; align-items:center; gap:6px; white-space:nowrap;">
+              <strong>${money(m.total)}</strong>
+              ${m.type === "venta" && m.sale_id ? `<button type="button" class="btn btn-danger-soft btn-sm" style="padding:4px 8px;" title="Eliminar venta" onclick="deleteSale(${m.sale_id}, ${m.total})">🗑️</button>` : ""}
+            </div>
           </div>
         `;
       }).join("");
