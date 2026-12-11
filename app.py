@@ -1,6 +1,12 @@
-import os, sqlite3
-from datetime import datetime, timedelta
+import os, json, sqlite3
+from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, send_file
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("America/Bogota")
+except Exception:
+    TZ = timezone(timedelta(hours=-5))
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("TIENDA_DB", os.path.join(BASE, "data", "tienda.db"))
@@ -9,9 +15,21 @@ os.makedirs(os.path.dirname(DB), exist_ok=True)
 os.makedirs(BK, exist_ok=True)
 LOW = 5  # "poco inventario" = 5 unidades o menos
 
+DB_URL = (os.environ.get("DATABASE_URL") or "").strip()
+if DB_URL.startswith("postgres://"):
+    DB_URL = "postgresql://" + DB_URL[len("postgres://"):]
+
+USE_PG = bool(DB_URL)
+if USE_PG:
+    import psycopg2
+    import psycopg2.extras
+    IntegrityErrors = (sqlite3.IntegrityError, psycopg2.IntegrityError)
+else:
+    IntegrityErrors = (sqlite3.IntegrityError,)
+
 app = Flask(__name__, static_folder="static", static_url_path="")
 
-SCHEMA = """
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS products(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   code TEXT UNIQUE NOT NULL,
@@ -70,38 +88,136 @@ CREATE TABLE IF NOT EXISTS credit_ledger(
 );
 """
 
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS products(
+  id SERIAL PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  category TEXT DEFAULT '',
+  buy_price DOUBLE PRECISION NOT NULL,
+  sell_price DOUBLE PRECISION NOT NULL,
+  stock INTEGER NOT NULL DEFAULT 0 CHECK(stock>=0),
+  description TEXT DEFAULT '',
+  active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS sales(
+  id SERIAL PRIMARY KEY,
+  date TEXT NOT NULL,
+  total DOUBLE PRECISION NOT NULL,
+  payment_type TEXT NOT NULL DEFAULT 'contado',
+  customer_id INTEGER,
+  paid_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  note TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS movements(
+  id SERIAL PRIMARY KEY,
+  type TEXT NOT NULL,
+  date TEXT NOT NULL,
+  product_id INTEGER NOT NULL,
+  product_name TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  unit_price DOUBLE PRECISION NOT NULL,
+  unit_cost DOUBLE PRECISION NOT NULL,
+  total DOUBLE PRECISION NOT NULL,
+  stock_before INTEGER NOT NULL,
+  stock_after INTEGER NOT NULL,
+  sale_id INTEGER,
+  note TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS customers(
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS credit_ledger(
+  id SERIAL PRIMARY KEY,
+  customer_id INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  date TEXT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  sale_id INTEGER,
+  note TEXT DEFAULT ''
+);
+"""
+
+class DBConn:
+    def __init__(self):
+        if USE_PG:
+            self.conn = psycopg2.connect(DB_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+            self.cur = self.conn.cursor()
+        else:
+            self.conn = sqlite3.connect(DB)
+            self.conn.row_factory = sqlite3.Row
+            self.cur = self.conn.cursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type:
+                self.conn.rollback()
+            else:
+                self.conn.commit()
+        finally:
+            self.cur.close()
+            self.conn.close()
+
+    def begin_write(self):
+        if USE_PG:
+            self.cur.execute("LOCK TABLE products, customers, sales, movements, credit_ledger IN SHARE ROW EXCLUSIVE MODE")
+        else:
+            self.cur.execute("BEGIN IMMEDIATE")
+
+    def execute(self, sql, args=()):
+        if USE_PG:
+            sql = sql.replace("?", "%s")
+        self.cur.execute(sql, args)
+        return self.cur
+
+    def insert(self, sql, args=()):
+        if USE_PG:
+            sql = sql.replace("?", "%s") + " RETURNING id"
+            self.cur.execute(sql, args)
+            return self.cur.fetchone()["id"]
+        self.cur.execute(sql, args)
+        return self.cur.lastrowid
+
 def db():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
+    return DBConn()
 
 def init():
     with db() as c:
-        c.executescript(SCHEMA)
-        cols = {r["name"] for r in c.execute("PRAGMA table_info(sales)").fetchall()}
-        if "payment_type" not in cols:
-            c.execute("ALTER TABLE sales ADD COLUMN payment_type TEXT NOT NULL DEFAULT 'contado'")
-        if "customer_id" not in cols:
-            c.execute("ALTER TABLE sales ADD COLUMN customer_id INTEGER")
-        if "paid_amount" not in cols:
-            c.execute("ALTER TABLE sales ADD COLUMN paid_amount REAL NOT NULL DEFAULT 0")
-            c.execute("UPDATE sales SET paid_amount = total WHERE payment_type = 'contado'")
-        if "note" not in cols:
-            c.execute("ALTER TABLE sales ADD COLUMN note TEXT DEFAULT ''")
+        if USE_PG:
+            c.execute(SCHEMA_PG)
+        else:
+            c.cur.executescript(SCHEMA_SQLITE)
 
 def rows(c, sql, args=()):
     return [dict(r) for r in c.execute(sql, args).fetchall()]
 
+def now_dt():
+    return datetime.now(TZ)
+
 def now():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_dt().strftime("%Y-%m-%d %H:%M:%S")
 
 @app.errorhandler(ValueError)
 def bad(e):
     return jsonify(error=str(e)), 400
 
-@app.errorhandler(sqlite3.IntegrityError)
-def dup(e):
-    return jsonify(error="Ya existe un producto con ese código"), 400
+@app.errorhandler(Exception)
+def handle_err(e):
+    if isinstance(e, IntegrityErrors):
+        return jsonify(error="Ya existe un producto con ese código"), 400
+    raise e
 
 @app.get("/")
 def index():
@@ -128,7 +244,7 @@ def log(c, typ, date, p, qty, price, cost, total, before, after, sale_id=None, n
 
 def customer_balance(c, cid):
     r = c.execute(
-        "SELECT COALESCE(SUM(CASE WHEN type='fiado' THEN amount ELSE -amount END), 0) bal "
+        "SELECT COALESCE(SUM(CASE WHEN type='fiado' THEN amount ELSE -amount END), 0) AS bal "
         "FROM credit_ledger WHERE customer_id=?",
         (cid,),
     ).fetchone()
@@ -137,12 +253,12 @@ def customer_balance(c, cid):
 # ---------- Productos ----------
 @app.get("/api/products")
 def products():
-    q = "%" + (request.args.get("q") or "").strip() + "%"
+    q = "%" + (request.args.get("q") or "").strip().lower() + "%"
     with db() as c:
         return jsonify(
             rows(
                 c,
-                "SELECT * FROM products WHERE active=1 AND (name LIKE ? OR code LIKE ? OR category LIKE ?) "
+                "SELECT * FROM products WHERE active=1 AND (LOWER(name) LIKE ? OR LOWER(code) LIKE ? OR LOWER(category) LIKE ?) "
                 "ORDER BY name",
                 (q, q, q),
             )
@@ -152,11 +268,11 @@ def products():
 def product_new():
     name, code, cat, b, s, st, desc = pdata(request.json or {})
     with db() as c:
-        pid = c.execute(
+        pid = c.insert(
             "INSERT INTO products(code,name,category,buy_price,sell_price,stock,description) "
             "VALUES(?,?,?,?,?,?,?)",
             (code, name, cat, b, s, st, desc),
-        ).lastrowid
+        )
         if st > 0:
             log(c, "surtido", now(), dict(id=pid, name=name), st, b, b, b * st, 0, st, note="Inventario inicial")
     return jsonify(id=pid)
@@ -188,7 +304,7 @@ def product_edit(pid):
 @app.delete("/api/products/<int:pid>")
 def product_del(pid):
     with db() as c:
-        c.execute("UPDATE products SET active=0, code=code||'#del'||id WHERE id=?", (pid,))
+        c.execute("UPDATE products SET active=0, code=code||'#del'||CAST(id AS TEXT) WHERE id=?", (pid,))
     return jsonify(ok=True)
 
 # ---------- Surtidos (SUMAN) ----------
@@ -197,15 +313,15 @@ def restock():
     d = request.json or {}
     try:
         pid, qty, cost = int(d["product_id"]), int(d["qty"]), float(d["cost_total"])
-        day = d.get("date") or datetime.now().strftime("%Y-%m-%d")
+        day = d.get("date") or now_dt().strftime("%Y-%m-%d")
         datetime.strptime(day, "%Y-%m-%d")
     except (KeyError, TypeError, ValueError):
         raise ValueError("Datos del surtido inválidos")
     if qty <= 0 or cost < 0:
         raise ValueError("La cantidad debe ser mayor a 0 y el costo no puede ser negativo")
-    date = day + " " + datetime.now().strftime("%H:%M:%S")
+    date = day + " " + now_dt().strftime("%H:%M:%S")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        c.begin_write()
         p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
         if not p:
             raise ValueError("El producto no existe")
@@ -218,7 +334,7 @@ def restock():
 # ---------- Personas que deben (Fiados) ----------
 @app.get("/api/customers")
 def customers_list():
-    q = "%" + (request.args.get("q") or "").strip() + "%"
+    q = "%" + (request.args.get("q") or "").strip().lower() + "%"
     only_debt = request.args.get("debt") == "1"
     with db() as c:
         sql = """
@@ -229,11 +345,11 @@ def customers_list():
               MAX(cl.date) AS last_activity
             FROM customers cu
             LEFT JOIN credit_ledger cl ON cl.customer_id = cu.id
-            WHERE cu.active = 1 AND (cu.name LIKE ? OR cu.phone LIKE ? OR cu.note LIKE ?)
+            WHERE cu.active = 1 AND (LOWER(cu.name) LIKE ? OR LOWER(cu.phone) LIKE ? OR LOWER(cu.note) LIKE ?)
             GROUP BY cu.id
         """
         if only_debt:
-            sql += " HAVING balance > 0.001"
+            sql += " HAVING COALESCE(SUM(CASE WHEN cl.type='fiado' THEN cl.amount ELSE -cl.amount END), 0) > 0.001"
         sql += " ORDER BY balance DESC, cu.name ASC"
         return jsonify(rows(c, sql, (q, q, q)))
 
@@ -246,10 +362,10 @@ def customer_new():
     phone = (d.get("phone") or "").strip()
     note = (d.get("note") or "").strip()
     with db() as c:
-        cid = c.execute(
+        cid = c.insert(
             "INSERT INTO customers(name,phone,note,created_at) VALUES(?,?,?,?)",
             (name, phone, note, now()),
-        ).lastrowid
+        )
     return jsonify(id=cid, name=name, phone=phone, note=note, balance=0)
 
 @app.put("/api/customers/<int:cid>")
@@ -297,7 +413,7 @@ def customer_abono(cid):
         raise ValueError("El abono debe ser mayor a 0")
     note = (d.get("note") or "").strip() or "Abono recibido"
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        c.begin_write()
         cu = c.execute("SELECT * FROM customers WHERE id=? AND active=1", (cid,)).fetchone()
         if not cu:
             raise ValueError("La persona no existe")
@@ -324,7 +440,7 @@ def customer_direct_charge(cid):
     if not note:
         raise ValueError("Escribe qué llevó fiado")
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        c.begin_write()
         cu = c.execute("SELECT * FROM customers WHERE id=? AND active=1", (cid,)).fetchone()
         if not cu:
             raise ValueError("La persona no existe")
@@ -364,7 +480,7 @@ def sale():
 
     date = now()
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        c.begin_write()
         cu = None
         if payment_type == "fiado":
             if not customer_id:
@@ -391,10 +507,10 @@ def sale():
         paid_amount = total if payment_type == "contado" else initial_payment
         cid_val = cu["id"] if cu else None
 
-        sid = c.execute(
+        sid = c.insert(
             "INSERT INTO sales(date,total,payment_type,customer_id,paid_amount,note) VALUES(?,?,?,?,?,?)",
             (date, total, payment_type, cid_val, paid_amount, sale_note),
-        ).lastrowid
+        )
 
         summary_parts = []
         for p, qty in lines:
@@ -439,8 +555,8 @@ def movements():
     elif a.get("type") == "fiado":
         sql.append("AND m.type='venta' AND s.payment_type='fiado'")
     if a.get("q"):
-        sql.append("AND (m.product_name LIKE ? OR p.code LIKE ? OR cu.name LIKE ? OR m.note LIKE ?)")
-        args += ["%" + a["q"] + "%"] * 4
+        sql.append("AND (LOWER(m.product_name) LIKE ? OR LOWER(p.code) LIKE ? OR LOWER(cu.name) LIKE ? OR LOWER(m.note) LIKE ?)")
+        args += ["%" + a["q"].lower() + "%"] * 4
     if a.get("from"):
         sql.append("AND m.date>=?")
         args.append(a["from"])
@@ -453,14 +569,14 @@ def movements():
 
 @app.get("/api/credit-movements")
 def credit_movements():
-    q = "%" + (request.args.get("q") or "").strip() + "%"
+    q = "%" + (request.args.get("q") or "").strip().lower() + "%"
     with db() as c:
         return jsonify(
             rows(
                 c,
                 "SELECT cl.*, cu.name AS customer_name FROM credit_ledger cl "
                 "JOIN customers cu ON cu.id=cl.customer_id "
-                "WHERE cu.name LIKE ? OR cl.note LIKE ? ORDER BY cl.id DESC LIMIT 300",
+                "WHERE LOWER(cu.name) LIKE ? OR LOWER(cl.note) LIKE ? ORDER BY cl.id DESC LIMIT 300",
                 (q, q),
             )
         )
@@ -469,35 +585,35 @@ def credit_movements():
 def period(c, since):
     base = dict(
         c.execute(
-            "SELECT COALESCE(SUM(total),0) sold, COALESCE(SUM(qty*(unit_price-unit_cost)),0) profit, "
-            "COUNT(DISTINCT sale_id) sales FROM movements WHERE type='venta' AND date>=?",
+            "SELECT COALESCE(SUM(total),0) AS sold, COALESCE(SUM(qty*(unit_price-unit_cost)),0) AS profit, "
+            "COUNT(DISTINCT sale_id) AS sales FROM movements WHERE type='venta' AND date>=?",
             (since,),
         ).fetchone()
     )
     cash_sales = float(
         c.execute(
-            "SELECT COALESCE(SUM(total),0) v FROM sales WHERE payment_type='contado' AND date>=?",
+            "SELECT COALESCE(SUM(total),0) AS v FROM sales WHERE payment_type='contado' AND date>=?",
             (since,),
         ).fetchone()["v"]
         or 0
     )
     abonos = float(
         c.execute(
-            "SELECT COALESCE(SUM(amount),0) v FROM credit_ledger WHERE type='abono' AND date>=?",
+            "SELECT COALESCE(SUM(amount),0) AS v FROM credit_ledger WHERE type='abono' AND date>=?",
             (since,),
         ).fetchone()["v"]
         or 0
     )
     fiado_new = float(
         c.execute(
-            "SELECT COALESCE(SUM(amount),0) v FROM credit_ledger WHERE type='fiado' AND date>=?",
+            "SELECT COALESCE(SUM(amount),0) AS v FROM credit_ledger WHERE type='fiado' AND date>=?",
             (since,),
         ).fetchone()["v"]
         or 0
     )
     restock_spent = float(
         c.execute(
-            "SELECT COALESCE(SUM(total),0) v FROM movements WHERE type='surtido' AND date>=?",
+            "SELECT COALESCE(SUM(total),0) AS v FROM movements WHERE type='surtido' AND date>=?",
             (since,),
         ).fetchone()["v"]
         or 0
@@ -509,7 +625,7 @@ def period(c, since):
     return base
 
 def since_dates():
-    t = datetime.now().date()
+    t = now_dt().date()
     return {
         "day": str(t),
         "week": str(t - timedelta(days=t.weekday())),
@@ -520,13 +636,14 @@ def since_dates():
 @app.get("/api/dashboard")
 def dashboard():
     s = since_dates()
+    agg_fn = "string_agg" if USE_PG else "group_concat"
     with db() as c:
         today = period(c, s["day"])
-        t = datetime.now().date()
+        t = now_dt().date()
         sold = {
             r["d"]: r["t"]
             for r in c.execute(
-                "SELECT substr(date,1,10) d, SUM(total) t FROM movements WHERE type='venta' AND date>=? GROUP BY d",
+                "SELECT substr(date,1,10) AS d, SUM(total) AS t FROM movements WHERE type='venta' AND date>=? GROUP BY substr(date,1,10)",
                 (str(t - timedelta(days=6)),),
             )
         }
@@ -535,18 +652,19 @@ def dashboard():
             for i in range(6, -1, -1)
         ]
         agg = dict(
-            c.execute("SELECT COUNT(*) refs, COALESCE(SUM(stock),0) units FROM products WHERE active=1").fetchone()
+            c.execute("SELECT COUNT(*) AS refs, COALESCE(SUM(stock),0) AS units FROM products WHERE active=1").fetchone()
         )
         debt_row = c.execute(
-            "SELECT COALESCE(SUM(CASE WHEN cl.type='fiado' THEN cl.amount ELSE -cl.amount END), 0) total_debt "
+            "SELECT COALESCE(SUM(CASE WHEN cl.type='fiado' THEN cl.amount ELSE -cl.amount END), 0) AS total_debt "
             "FROM credit_ledger cl JOIN customers cu ON cu.id=cl.customer_id WHERE cu.active=1"
         ).fetchone()
         debtors_count = c.execute(
-            "SELECT COUNT(*) cnt FROM ("
-            "  SELECT cu.id, SUM(CASE WHEN cl.type='fiado' THEN cl.amount ELSE -cl.amount END) bal "
+            "SELECT COUNT(*) AS cnt FROM ("
+            "  SELECT cu.id "
             "  FROM customers cu JOIN credit_ledger cl ON cl.customer_id=cu.id "
-            "  WHERE cu.active=1 GROUP BY cu.id HAVING bal > 0.001"
-            ")"
+            "  WHERE cu.active=1 GROUP BY cu.id "
+            "  HAVING SUM(CASE WHEN cl.type='fiado' THEN cl.amount ELSE -cl.amount END) > 0.001"
+            ") sub"
         ).fetchone()["cnt"]
 
         return jsonify(
@@ -562,10 +680,10 @@ def dashboard():
             ),
             last_sales=rows(
                 c,
-                "SELECT s.id,s.date,s.total,s.payment_type,cu.name AS customer_name,"
-                "(SELECT group_concat(product_name||' x'||qty, ', ') FROM movements WHERE sale_id=s.id) items "
-                "FROM sales s LEFT JOIN customers cu ON cu.id=s.customer_id "
-                "ORDER BY s.id DESC LIMIT 8",
+                f"SELECT s.id,s.date,s.total,s.payment_type,cu.name AS customer_name,"
+                f"(SELECT {agg_fn}(product_name||' x'||CAST(qty AS TEXT), ', ') FROM movements WHERE sale_id=s.id) AS items "
+                f"FROM sales s LEFT JOIN customers cu ON cu.id=s.customer_id "
+                f"ORDER BY s.id DESC LIMIT 8",
             ),
         )
 
@@ -576,8 +694,8 @@ def reports():
             periods={k: period(c, v) for k, v in since_dates().items()},
             top=rows(
                 c,
-                "SELECT product_name name, SUM(qty) qty, SUM(total) total FROM movements WHERE type='venta' "
-                "GROUP BY product_id ORDER BY qty DESC LIMIT 10",
+                "SELECT product_name AS name, SUM(qty) AS qty, SUM(total) AS total FROM movements WHERE type='venta' "
+                "GROUP BY product_id, product_name ORDER BY qty DESC LIMIT 10",
             ),
             most=rows(c, "SELECT name,stock FROM products WHERE active=1 ORDER BY stock DESC LIMIT 5"),
             least=rows(c, "SELECT name,stock FROM products WHERE active=1 ORDER BY stock ASC LIMIT 5"),
@@ -586,8 +704,18 @@ def reports():
 # ---------- Copia de seguridad ----------
 @app.get("/api/backup")
 def backup():
-    f = os.path.join(BK, "tienda_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".db")
-    src, dst = db(), sqlite3.connect(f)
+    if USE_PG:
+        f = os.path.join(BK, "tienda_backup_" + now_dt().strftime("%Y%m%d_%H%M%S") + ".json")
+        with db() as c:
+            data = {
+                t: rows(c, f"SELECT * FROM {t} ORDER BY id")
+                for t in ("products", "sales", "movements", "customers", "credit_ledger")
+            }
+        with open(f, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        return send_file(f, as_attachment=True)
+    f = os.path.join(BK, "tienda_" + now_dt().strftime("%Y%m%d_%H%M%S") + ".db")
+    src, dst = sqlite3.connect(DB), sqlite3.connect(f)
     src.backup(dst)
     dst.close()
     src.close()
@@ -607,12 +735,14 @@ def lan_ip():
         s.close()
 
 if __name__ == "__main__":
-    import threading, webbrowser
-    print("\n==============================================")
-    print("  MI TIENDA - Control personal de inventario y fiados")
-    print("  En este computador:  http://localhost:5000")
-    print(f"  En tu celular (mismo WiFi):  http://{lan_ip()}:5000")
-    print("  Para cerrar el programa cierra esta ventana.")
-    print("==============================================\n")
-    threading.Timer(1.2, lambda: webbrowser.open("http://localhost:5000")).start()
-    app.run(host=os.environ.get("HOST", "0.0.0.0"), port=5000, debug=False)
+    port = int(os.environ.get("PORT", 5000))
+    if not os.environ.get("RENDER"):
+        import threading, webbrowser
+        print("\n==============================================")
+        print("  MI TIENDA - Control personal de inventario y fiados")
+        print(f"  En este computador:  http://localhost:{port}")
+        print(f"  En tu celular (mismo WiFi):  http://{lan_ip()}:{port}")
+        print("  Para cerrar el programa cierra esta ventana.")
+        print("==============================================\n")
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{port}")).start()
+    app.run(host=os.environ.get("HOST", "0.0.0.0"), port=port, debug=False)
