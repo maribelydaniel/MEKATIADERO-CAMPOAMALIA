@@ -536,6 +536,21 @@ def sale():
 
     return jsonify(id=sid, total=total, payment_type=payment_type, paid_amount=paid_amount)
 
+@app.delete("/api/sales/<int:sid>")
+def sale_delete(sid):
+    with db() as c:
+        c.begin_write()
+        s = c.execute("SELECT * FROM sales WHERE id=?", (sid,)).fetchone()
+        if not s:
+            raise ValueError("La venta no existe o ya fue eliminada")
+        items = rows(c, "SELECT * FROM movements WHERE sale_id=? AND type='venta'", (sid,))
+        for it in items:
+            c.execute("UPDATE products SET stock = stock + ? WHERE id=?", (it["qty"], it["product_id"]))
+        c.execute("DELETE FROM credit_ledger WHERE sale_id=?", (sid,))
+        c.execute("DELETE FROM movements WHERE sale_id=?", (sid,))
+        c.execute("DELETE FROM sales WHERE id=?", (sid,))
+    return jsonify(ok=True)
+
 # ---------- Historial ----------
 @app.get("/api/movements")
 def movements():
