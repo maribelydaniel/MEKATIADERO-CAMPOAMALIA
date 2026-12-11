@@ -633,6 +633,92 @@ def since_dates():
         "all": "0000",
     }
 
+def build_daily_reports(c):
+    sales_list = rows(
+        c,
+        "SELECT s.id, s.date, s.total, s.payment_type, cu.name AS customer_name "
+        "FROM sales s LEFT JOIN customers cu ON cu.id=s.customer_id "
+        "ORDER BY s.date DESC, s.id DESC LIMIT 1500"
+    )
+    mov_list = rows(
+        c,
+        "SELECT sale_id, date, product_name, qty, total, qty*(unit_price-unit_cost) AS profit "
+        "FROM movements WHERE type='venta' ORDER BY id ASC LIMIT 5000"
+    )
+    abono_list = rows(
+        c,
+        "SELECT date, amount FROM credit_ledger WHERE type='abono' ORDER BY id DESC LIMIT 1500"
+    )
+
+    sale_items = {}
+    sale_profit = {}
+    for m in mov_list:
+        sid = m.get("sale_id")
+        if sid is not None:
+            sale_items.setdefault(sid, []).append(f"{m['product_name']} x{m['qty']}")
+            sale_profit[sid] = sale_profit.get(sid, 0.0) + float(m.get("profit") or 0)
+
+    days_map = {}
+
+    def ensure_day(d_str):
+        if d_str not in days_map:
+            days_map[d_str] = {
+                "day": d_str,
+                "sales": 0,
+                "sold": 0.0,
+                "profit": 0.0,
+                "contado": 0.0,
+                "fiado": 0.0,
+                "abonos": 0.0,
+                "prod_qty": {},
+                "details": [],
+            }
+        return days_map[d_str]
+
+    for s in sales_list:
+        d_str = (s.get("date") or "")[:10]
+        if not d_str:
+            continue
+        rec = ensure_day(d_str)
+        tot = float(s.get("total") or 0)
+        prof = sale_profit.get(s["id"], 0.0)
+        rec["sales"] += 1
+        rec["sold"] += tot
+        rec["profit"] += prof
+        if s.get("payment_type") == "fiado":
+            rec["fiado"] += tot
+        else:
+            rec["contado"] += tot
+        rec["details"].append({
+            "id": s["id"],
+            "time": (s.get("date") or "")[11:16],
+            "total": tot,
+            "payment_type": s.get("payment_type") or "contado",
+            "customer_name": s.get("customer_name") or "",
+            "items": ", ".join(sale_items.get(s["id"], [])) or "Venta",
+        })
+
+    for m in mov_list:
+        d_str = (m.get("date") or "")[:10]
+        if d_str in days_map:
+            pq = days_map[d_str]["prod_qty"]
+            pname = m.get("product_name") or ""
+            pq[pname] = pq.get(pname, 0) + int(m.get("qty") or 0)
+
+    for a in abono_list:
+        d_str = (a.get("date") or "")[:10]
+        if d_str:
+            rec = ensure_day(d_str)
+            rec["abonos"] += float(a.get("amount") or 0)
+
+    result = []
+    for d_str in sorted(days_map.keys(), reverse=True):
+        rec = days_map[d_str]
+        pq = rec.pop("prod_qty")
+        rec["items_summary"] = ", ".join(f"{k} x{v}" for k, v in pq.items())
+        result.append(rec)
+    return result
+
 @app.get("/api/dashboard")
 def dashboard():
     s = since_dates()
@@ -692,6 +778,7 @@ def reports():
     with db() as c:
         return jsonify(
             periods={k: period(c, v) for k, v in since_dates().items()},
+            daily=build_daily_reports(c),
             top=rows(
                 c,
                 "SELECT product_name AS name, SUM(qty) AS qty, SUM(total) AS total FROM movements WHERE type='venta' "
