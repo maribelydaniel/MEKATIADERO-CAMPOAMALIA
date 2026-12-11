@@ -202,6 +202,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
     /* Inputs & Buttons */
@@ -514,6 +515,38 @@
     .pill-amber { background: var(--amber-soft); color: var(--amber-dark); }
     .pill-indigo { background: var(--indigo-soft); color: var(--indigo); }
 
+    /* Daily expandable card */
+    .day-block {
+      border-bottom: 1px solid var(--border);
+      padding: 12px 0;
+    }
+    .day-block:last-child { border-bottom: none; }
+    .day-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .day-details {
+      margin-top: 10px;
+      background: var(--surface-2);
+      border-radius: 12px;
+      padding: 10px 12px;
+      display: none;
+    }
+    .day-details.open { display: block; }
+    .day-sale-line {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+      border-bottom: 1px dashed var(--border);
+      font-size: 12px;
+    }
+    .day-sale-line:last-child { border-bottom: none; }
+
     /* Modals */
     .modal-backdrop {
       position: fixed;
@@ -770,6 +803,17 @@
         <div class="bar-chart" id="salesChart"></div>
       </div>
 
+      <div class="card">
+        <div class="card-title">
+          <span>📆 Ventas registradas por día</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input type="date" id="reportDayFilter" style="width:auto; padding:6px 10px; font-size:13px;" onchange="renderDailySales()" />
+            <button type="button" class="btn btn-soft btn-sm" id="btnClearDayFilter" style="display:none" onclick="clearDayFilter()">Ver todos</button>
+          </div>
+        </div>
+        <div id="dailySalesList"></div>
+      </div>
+
       <div class="form-grid cols-2">
         <div class="card">
           <div class="card-title">⚠️ Productos con pocas unidades</div>
@@ -967,6 +1011,7 @@
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <button class="btn btn-primary btn-sm" id="btnDetailAbono">💰 Anotar Abono</button>
           <button class="btn btn-soft btn-sm" id="btnDetailEdit">✏️ Editar</button>
+          <button class="btn btn-danger-soft btn-sm" id="btnDetailDelete" title="Eliminar persona">🗑️</button>
         </div>
       </div>
 
@@ -999,6 +1044,7 @@
   <script>
     let allProducts = [];
     let allCustomers = [];
+    let dailyReports = [];
     let cart = {};
     let selectedCategory = "";
     let payType = "contado";
@@ -1006,6 +1052,22 @@
     let onlyLowStockFilter = false;
 
     const money = (v) => "$" + Math.round(Number(v || 0)).toLocaleString("es-CO");
+
+    function formatDayLabel(isoDay) {
+      if (!isoDay) return "";
+      const parts = isoDay.split("-").map(Number);
+      const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const diffDays = Math.round((today - dt) / 86400000);
+      const dias = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+      const dd = String(parts[2]).padStart(2, "0");
+      const mm = String(parts[1]).padStart(2, "0");
+      const base = `${dias[dt.getDay()]} ${dd}/${mm}/${parts[0]}`;
+      if (diffDays === 0) return `Hoy · ${base}`;
+      if (diffDays === 1) return `Ayer · ${base}`;
+      return base;
+    }
 
     function toast(msg, type = "ok") {
       const el = document.getElementById("toast");
@@ -1336,6 +1398,18 @@
       }
     }
 
+    async function deleteCustomer(cid, name) {
+      if (!confirm(`¿Eliminar la cuenta de "${name}"?`)) return;
+      try {
+        await api(`/api/customers/${cid}`, { method: "DELETE" });
+        closeModal("modalCustDetail");
+        toast("Cuenta eliminada");
+        await loadCustomers();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    }
+
     function openAbonoModal(cid, name, bal) {
       document.getElementById("abonoCustId").value = cid;
       document.getElementById("abonoMaxBal").value = bal;
@@ -1385,6 +1459,9 @@
 
       const btnEd = document.getElementById("btnDetailEdit");
       btnEd.onclick = () => { closeModal("modalCustDetail"); openCustomerModal(false, cu); };
+
+      const btnDel = document.getElementById("btnDetailDelete");
+      btnDel.onclick = () => deleteCustomer(cu.id, cu.name);
 
       const list = document.getElementById("detailEntriesList");
       if (!data.entries.length) {
@@ -1575,6 +1652,64 @@
       } catch (_) {}
     }
 
+    function toggleDayDetail(dayStr) {
+      const el = document.getElementById("day-det-" + dayStr);
+      if (el) el.classList.toggle("open");
+    }
+
+    function clearDayFilter() {
+      document.getElementById("reportDayFilter").value = "";
+      renderDailySales();
+    }
+
+    function renderDailySales() {
+      const filterVal = document.getElementById("reportDayFilter").value;
+      const btnClear = document.getElementById("btnClearDayFilter");
+      btnClear.style.display = filterVal ? "inline-flex" : "none";
+
+      const list = filterVal ? dailyReports.filter(d => d.day === filterVal) : dailyReports;
+      const box = document.getElementById("dailySalesList");
+
+      if (!list.length) {
+        box.innerHTML = `<p style="color:var(--muted); font-size:13px; text-align:center; padding:10px 0;">
+          ${filterVal ? "No hay ventas anotadas en esa fecha." : "Aún no tienes ventas registradas por día."}
+        </p>`;
+        return;
+      }
+
+      box.innerHTML = list.map((d, idx) => `
+        <div class="day-block">
+          <div class="day-header" onclick="toggleDayDetail('${d.day}')">
+            <div style="min-width:0; flex:1;">
+              <div style="font-weight:800; font-size:14px;">${formatDayLabel(d.day)} <span style="font-size:11px; color:var(--muted); font-weight:600;">▾ ver detalle</span></div>
+              <div style="font-size:12px; color:var(--muted); margin-top:2px;">
+                ${d.sales} venta${d.sales === 1 ? "" : "s"} · Contado: ${money(d.contado)} · Fiado: ${money(d.fiado)}${d.abonos > 0 ? ` · Abonos: ${money(d.abonos)}` : ""}
+              </div>
+              ${d.items_summary ? `<div style="font-size:12px; color:var(--ink); margin-top:3px;">🛒 ${d.items_summary}</div>` : ""}
+            </div>
+            <div style="text-align:right; white-space:nowrap;">
+              <div style="font-weight:900; font-size:16px;">${money(d.sold)}</div>
+              <div style="font-size:11px; color:var(--primary-dark); font-weight:700;">Ganancia: ${money(d.profit)}</div>
+            </div>
+          </div>
+          <div class="day-details ${idx === 0 || filterVal ? "open" : ""}" id="day-det-${d.day}">
+            ${d.details.length ? d.details.map(s => `
+              <div class="day-sale-line">
+                <div style="min-width:0; flex:1;">
+                  <span style="color:var(--muted); font-weight:700;">${s.time || ""}</span>
+                  <span class="pill ${s.payment_type === "fiado" ? "pill-amber" : "pill-green"}" style="margin:0 4px;">
+                    ${s.payment_type === "fiado" ? `Fiado${s.customer_name ? " · " + s.customer_name : ""}` : "Contado"}
+                  </span>
+                  <span>${s.items}</span>
+                </div>
+                <strong>${money(s.total)}</strong>
+              </div>
+            `).join("") : `<div style="font-size:12px; color:var(--muted);">Solo se recibieron abonos este día.</div>`}
+          </div>
+        </div>
+      `).join("");
+    }
+
     async function loadSummary() {
       const [dash, rep] = await Promise.all([api("/api/dashboard"), api("/api/reports")]);
       document.getElementById("kpiCashToday").textContent = money(dash.today.cash_in);
@@ -1596,6 +1731,9 @@
           </div>
         `;
       }).join("");
+
+      dailyReports = rep.daily || [];
+      renderDailySales();
 
       const lowBox = document.getElementById("lowStockList");
       lowBox.innerHTML = dash.low.length ? dash.low.map(p => `
